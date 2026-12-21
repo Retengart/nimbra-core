@@ -9,6 +9,12 @@ mailbox or the Keychain (the FFI tests use an in-memory one and a temporary fold
 
 ## Live tests
 
+To check SMTP acceptance and IMAP filing separately with the local servers below, run
+`cargo test -p nimbra-core --lib live_submission_with_sent -- --ignored` with `NIMBRA_TEST_CA` set.
+The test submits one synthetic message with no recognized Sent folder, rebuilds the client with
+SMTP unavailable, then reloads Sent twice. It checks both the listed thread and the IMAP message
+count. Mailpit should have received exactly one new message.
+
 The IMAP and SMTP code (`imap_mail.rs`, `smtp.rs`, `mime.rs`) also has live tests that talk to real servers on your
 Mac: Dovecot for IMAP and Mailpit for SMTP, in containers (OrbStack or Docker). They're marked `#[ignore]`, so
 `cargo test` skips them. Run them when you change that code.

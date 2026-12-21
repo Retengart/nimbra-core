@@ -813,6 +813,18 @@ impl<P: Provider> Provider for Learning<P> {
     fn delete_draft(&self, id: &str) -> Result<()> {
         self.inner.delete_draft(id)
     }
+    fn retry_sent_copies(&self) -> Option<crate::mail::SentCopy> {
+        self.inner.retry_sent_copies()
+    }
+    fn send_with_copy(
+        &self,
+        draft: Option<&str>,
+        outgoing: &Outgoing,
+    ) -> Result<crate::mail::SentCopy> {
+        let copy = self.inner.send_with_copy(draft, outgoing)?;
+        self.contacts.learn(&[sent_met(outgoing)]);
+        Ok(copy)
+    }
     fn send_message(&self, outgoing: &Outgoing) -> Result<()> {
         self.inner.send_message(outgoing)?;
         self.contacts.learn(&[sent_met(outgoing)]);

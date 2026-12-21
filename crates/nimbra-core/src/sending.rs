@@ -291,6 +291,16 @@ impl Job {
     /// seconds before this returns (an IMAP account files it in Sent after). Once that is
     /// called, the result is `Ok`.
     pub fn send_then(&self, delivered: impl FnMut() + 'static) -> Option<anyhow::Result<()>> {
+        self.send_with_copy(delivered)
+            .map(|result| result.map(|_| ()))
+    }
+
+    /// Like send_then, retaining the filing outcome. An unconfirmed copy is still a
+    /// successful submission: it must leave the retry queue.
+    pub fn send_with_copy(
+        &self,
+        delivered: impl FnMut() + 'static,
+    ) -> Option<anyhow::Result<mail::SentCopy>> {
         {
             let mut state = self.state();
             if state.stage != Stage::Held {
@@ -301,14 +311,13 @@ impl Job {
         // On disk as possibly sent before the request leaves.
         self.write();
         let (draft_id, outgoing) = self.mail();
-        let result = mail::when_delivered(delivered, || match &draft_id {
-            Some(id) => self.client.send_draft(id, &outgoing),
-            None => self.client.send_message(&outgoing),
+        let result = mail::when_delivered(delivered, || {
+            self.client.send_with_copy(draft_id.as_deref(), &outgoing)
         });
         let mut state = self.state();
         if state.stage == Stage::Out {
             state.stage = match &result {
-                Ok(()) => Stage::Over,
+                Ok(_) => Stage::Over,
                 Err(error) if error.is::<mail::MayHaveArrived>() => Stage::Unsure,
                 // `mail::Busy` is raised before the request leaves (a JMAP request that
                 // waited too long for a slot, and the request that submits is the last one

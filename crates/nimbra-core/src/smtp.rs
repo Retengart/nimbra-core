@@ -879,6 +879,20 @@ mod tests {
     }
 
     #[test]
+    fn a_final_rejection_after_data_is_not_acceptance() {
+        let mut session = Fake::new("250 OK\r\n250 OK\r\n354 Go\r\n554 Rejected\r\n");
+        let result = deliver(
+            &mut session,
+            &Extensions::default(),
+            "me@example.com",
+            &recipients(&["a@example.org"]),
+            b"x",
+        );
+        assert!(result.is_err());
+        assert!(!result.unwrap_err().is::<MayHaveArrived>());
+    }
+
+    #[test]
     fn a_connection_lost_after_the_final_dot_may_have_sent() {
         let to = recipients(&["a@example.com"]);
         let mut session = Fake::new("250 OK\r\n250 OK\r\n354 Go\r\n");

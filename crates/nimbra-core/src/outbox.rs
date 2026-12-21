@@ -232,6 +232,8 @@ pub struct CaughtUp {
     /// Of those, the ones set aside: the server answered, but never to them (`TRIES`).
     pub set_aside: usize,
     pub sent: usize,
+    /// Worst filing outcome among messages accepted during this pass.
+    pub copy_warning: Option<mail::SentCopy>,
     /// Not sent by itself: the subject, whether it may have arrived all the same, and
     /// whether Drafts has it.
     pub kept: Vec<(String, bool, bool)>,
@@ -299,9 +301,16 @@ pub fn catch_up(
         }
     }
     for job in queue {
-        match job.send() {
+        match job.send_with_copy(|| {}) {
             None => {}
-            Some(Ok(())) => done.sent += 1,
+            Some(Ok(copy)) => {
+                done.sent += 1;
+                if copy == mail::SentCopy::Unconfirmed
+                    || (copy == mail::SentCopy::SavedLocally && done.copy_warning.is_none())
+                {
+                    done.copy_warning = Some(copy);
+                }
+            }
             Some(Err(error)) => {
                 let unsure = match job.stage() {
                     // The server had no room for it: it waits for the next pass, not
@@ -709,6 +718,36 @@ mod tests {
         assert_eq!(job.stage(), Stage::Over);
         assert_eq!(fake.sent.lock().unwrap().len(), 1);
         assert!(fake.drafts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unfiled_message_leaves_the_queue_without_resubmission() {
+        let fake = crate::testing::Fake::new("me@example.com");
+        fake.sent_copy_missing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let store = Arc::new(Store::temp());
+        let mail = QueuedMail {
+            draft_id: None,
+            outgoing: mail::Outgoing {
+                to: "ana@example.com".into(),
+                ..Default::default()
+            },
+        };
+        let job = Job::new("me".into(), 1, fake.clone(), Some(store.clone()), mail).unwrap();
+        let mut stuck = Stuck::default();
+        for count in [1, 0] {
+            let done = catch_up(&*fake, &[], std::slice::from_ref(&job), &mut stuck).unwrap();
+            assert_eq!(done.sent, count);
+            assert_eq!(
+                done.copy_warning,
+                (count == 1).then_some(mail::SentCopy::SavedLocally)
+            );
+            assert_eq!(job.stage(), Stage::Over);
+            assert!(done.kept.is_empty());
+        }
+        assert_eq!(fake.sent.lock().unwrap().len(), 1);
+        assert!(fake.drafts.lock().unwrap().is_empty());
+        assert!(store.names("sending-").is_empty());
     }
 
     #[test]

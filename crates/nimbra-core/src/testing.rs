@@ -63,6 +63,8 @@ pub struct Fake {
     pub empty_threads: Mutex<Vec<String>>,
     /// Sending fails as offline while the server answers the rest (its SMTP server, say).
     pub sending_unreachable: AtomicBool,
+    /// The server accepts submissions but filing in Sent cannot be confirmed.
+    pub sent_copy_missing: AtomicBool,
     /// Changes and sending fail as `Busy` (the server had no room for them) while the
     /// server answers the rest.
     pub busy: AtomicBool,
@@ -108,6 +110,7 @@ impl Fake {
             refused_threads: Mutex::new(Vec::new()),
             empty_threads: Mutex::new(Vec::new()),
             sending_unreachable: AtomicBool::new(false),
+            sent_copy_missing: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             changed: AtomicBool::new(false),
             counts_asked: AtomicU64::new(0),
@@ -633,6 +636,21 @@ impl Provider for Fake {
         locked(&self.drafts).remove(id);
         locked(&self.draft_threads).remove(id);
         Ok(())
+    }
+    fn send_with_copy(
+        &self,
+        draft: Option<&str>,
+        outgoing: &Outgoing,
+    ) -> Result<crate::mail::SentCopy> {
+        match draft {
+            Some(id) => self.send_draft(id, outgoing)?,
+            None => self.send_message(outgoing)?,
+        }
+        Ok(if self.sent_copy_missing.load(Ordering::SeqCst) {
+            crate::mail::SentCopy::SavedLocally
+        } else {
+            crate::mail::SentCopy::ProviderManaged
+        })
     }
     fn send_message(&self, outgoing: &Outgoing) -> Result<()> {
         self.online()?;

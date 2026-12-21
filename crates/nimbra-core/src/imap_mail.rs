@@ -43,12 +43,14 @@ use crate::imap_compress::{Ask as CompressAsk, Wire};
 use crate::mail::{
     Change, Changes, Draft, DraftGone, Errors, HistoryExpired, Label, MayHaveArrived, Message, Met,
     Offline, OtherMailbox, Outgoing, OutgoingFile, Person, Proton, Provider, RateLimited,
-    SavedDraft, SearchCount, Shared, SignedOut, Summary, View,
+    SavedDraft, SearchCount, SentCopy, Shared, SignedOut, Summary, View,
 };
 use crate::query::{Flag, Place, Query, Term, What};
 use crate::servers::{Secret, Security, Server, Servers};
 use crate::store::Store;
 use crate::tls::{self, TlsStream};
+
+mod sent_copy;
 
 type Session = ::imap::Session<Wire<TlsStream>>;
 
@@ -6120,6 +6122,10 @@ impl Client {
                 .append(&folder.name, raw)
                 .flags(flags.iter().cloned())
                 .finish()?;
+            // Tagged OK confirms APPEND even without UIDPLUS. Only Drafts needs a key.
+            if role == Role::Sent {
+                return Ok(None);
+            }
             let mailbox = Self::select(connection, &folder.name)?;
             let validity = appended.uid_validity.or(mailbox.uid_validity).unwrap_or(0);
             let uid = appended.uids.and_then(|uids| match uids.first() {
@@ -6139,7 +6145,7 @@ impl Client {
     fn in_sent(&self, message_id: &str) -> Result<bool> {
         self.with(true, |connection| {
             let Some(folder) = self.folder(connection, Role::Sent)? else {
-                return Ok(true);
+                bail!("This account has no Sent folder.");
             };
             Self::select(connection, &folder.name)?;
             Ok(find_by_message_id(&mut connection.session, message_id)?.is_some())
@@ -6161,7 +6167,7 @@ impl Client {
     /// Microsoft Graph, which takes the recipients from it and files it in Sent Items
     /// (`send_microsoft`); SMTP gets it without, and `recipients` has everyone. A saved
     /// draft sent as it is (`send_saved_draft`) keeps the From it was saved with.
-    fn deliver(&self, message: &[u8], recipients: &[String], message_id: &str) -> Result<()> {
+    fn deliver(&self, message: &[u8], recipients: &[String], message_id: &str) -> Result<SentCopy> {
         let smtp = |raw: &[u8]| self.send_over_smtp(raw, recipients);
         let filed_by_graph = match &self.credential {
             Credential::Microsoft(tokens) if !self.servers.smtp_has_own_login() => {
@@ -6177,27 +6183,25 @@ impl Client {
         crate::mail::delivered();
         // Gmail files what goes through its SMTP server in Sent Mail itself.
         if self.servers.is_gmail() {
-            return Ok(());
+            return Ok(SentCopy::ProviderManaged);
         }
-        // Sent: some servers file it themselves, a few seconds later. Graph always does
-        // (looked for all the same, so that it is indexed below).
-        let filed = (0..SENT_LOOKS).any(|_| {
-            std::thread::sleep(SENT_LOOK_EVERY);
-            self.in_sent(message_id).unwrap_or(true)
-        });
-        if !filed && !filed_by_graph {
-            let raw = crate::mail::without_bcc(message);
-            let _ = self.append(Role::Sent, &raw, message_id, &[::imap::types::Flag::Seen]);
-        }
+        let copy = self.file_sent(filed_by_graph, message_id, message);
+        self.index_sent();
+        Ok(copy)
+    }
+
+    fn index_sent(&self) {
         // Indexed now: while IDLE listens, the feed looks at Sent only every `SLOW_SYNC`.
-        let _ = self.with(true, |connection| {
+        let indexed = self.with(true, |connection| {
             if let Some(sent) = self.folder(connection, Role::Sent)? {
                 self.sync_folder(connection, &sent)?;
             }
             Ok(())
         });
+        if indexed.is_err() {
+            eprintln!("nimbra: could not refresh the Sent index after submission");
+        }
         self.save();
-        Ok(())
     }
 
     /// Hands a built message (`raw`, without its Bcc header) to the SMTP server, for
@@ -7167,13 +7171,7 @@ impl Provider for Client {
     }
 
     fn send_draft(&self, id: &str, outgoing: &Outgoing) -> Result<()> {
-        self.send_message(outgoing)?;
-        if let Err(error) = self.delete_draft(id)
-            && !crate::mail::is_gone(&error)
-        {
-            eprintln!("nimbra: a sent message's draft was left in Drafts");
-        }
-        Ok(())
+        self.send_with_copy(Some(id), outgoing).map(|_| ())
     }
 
     fn keep_as_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
@@ -7194,9 +7192,17 @@ impl Provider for Client {
         for list in [&draft.to, &draft.cc, &draft.bcc] {
             recipients.extend(crate::mail::addresses(list).map_err(crate::mail::before_sending)?);
         }
-        let message_id = header_message_id(&raw)
-            .map_or_else(|| crate::mail::new_message_id(&self.email), Ok)
-            .map_err(crate::mail::before_sending)?;
+        let (raw, message_id) = match header_message_id(&raw) {
+            Some(id) => (raw, id),
+            None => {
+                // Use the very same id on the wire and for the subsequent Sent search.
+                let id = crate::mail::new_message_id(&self.email)
+                    .map_err(crate::mail::before_sending)?;
+                let mut message = format!("Message-ID: {id}\r\n").into_bytes();
+                message.extend_from_slice(&raw);
+                (message.into(), id)
+            }
+        };
         self.deliver(&raw, &recipients, &message_id)?;
         if let Err(error) = self.delete_draft(id)
             && !crate::mail::is_gone(&error)
@@ -7213,6 +7219,14 @@ impl Provider for Client {
     }
 
     fn send_message(&self, outgoing: &Outgoing) -> Result<()> {
+        self.send_with_copy(None, outgoing).map(|_| ())
+    }
+
+    fn retry_sent_copies(&self) -> Option<SentCopy> {
+        self.retry_copies()
+    }
+
+    fn send_with_copy(&self, draft: Option<&str>, outgoing: &Outgoing) -> Result<SentCopy> {
         let (to, cc, bcc) = outgoing.recipients().map_err(crate::mail::before_sending)?;
         let extra = self
             .kept_files(outgoing)
@@ -7223,7 +7237,14 @@ impl Provider for Client {
             .to_rfc822_with_bcc_from(&from, &message_id, false, &extra, &self.keys())
             .map_err(crate::mail::before_sending)?;
         let recipients: Vec<String> = to.into_iter().chain(cc).chain(bcc).collect();
-        self.deliver(&message, &recipients, &message_id)
+        let copy = self.deliver(&message, &recipients, &message_id)?;
+        if let Some(id) = draft
+            && let Err(error) = self.delete_draft(id)
+            && !crate::mail::is_gone(&error)
+        {
+            eprintln!("nimbra: a sent message's draft was left in Drafts");
+        }
+        Ok(copy)
     }
 
     fn empty_bin(&self, bin: crate::mail::Bin) -> Result<usize> {
@@ -11406,6 +11427,42 @@ mod tests {
             }
         });
         assert_eq!(answer.unwrap(), 1);
+    }
+
+    #[test]
+    fn sent_search_distinguishes_absence_from_a_refused_or_interrupted_command() {
+        let id = "<unique@example.org>";
+        for (answers, expected) in [
+            ("* SEARCH 43\r\na3 OK found\r\n", Some(Some(43))),
+            ("* SEARCH\r\na3 OK empty\r\n", Some(None)),
+            ("a3 NO unavailable\r\n", None),
+            ("* SEARCH\r\n", None),
+        ] {
+            let (mut session, sent) = scripted(answers);
+            assert_eq!(find_by_message_id(&mut session, id).ok(), expected);
+            let wire = sent_after_sign_in(&sent);
+            assert!(wire.contains("UID SEARCH HEADER Message-ID"), "{wire}");
+        }
+    }
+
+    #[test]
+    fn sent_append_requires_a_tagged_ok_but_not_uidplus() {
+        for (reply, accepted) in [
+            ("a3 OK stored\r\n", true),
+            ("a3 OK [APPENDUID 7 11] stored\r\n", true),
+            ("a3 NO over quota\r\n", false),
+            ("", false),
+        ] {
+            let (mut session, sent) = scripted(&format!("+ Ready\r\n{reply}"));
+            let result = session
+                .append("Sent", b"body")
+                .flag(::imap::types::Flag::Seen)
+                .finish();
+            assert_eq!(result.is_ok(), accepted);
+            let wire = sent_after_sign_in(&sent);
+            assert_eq!(wire.matches("APPEND ").count(), 1);
+            assert!(wire.contains("\\Seen"));
+        }
     }
 
     /// A session signed in over `Scripted`, answering with `after` from then on.
@@ -17814,6 +17871,49 @@ mod live {
         let state = c.state.lock().unwrap();
         let archive = &state.folders["Archive"];
         assert!(!sweep_due(archive, now_secs()), "{:?}", archive.swept);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_submission_with_sent_unavailable_recovers_after_restart_without_smtp() {
+        let user = format!("filing{}@example.org", std::process::id());
+        let c = client(&user);
+        let store = Arc::new(Store::temp());
+        c.keep_rows_in(&store);
+        c.open().unwrap();
+        // Simulate a LIST response without a recognized Sent folder.
+        *c.folders.lock().unwrap() = Some(Vec::new());
+        let outgoing = Outgoing {
+            to: "bo@example.com".into(),
+            subject: "Recover this copy".into(),
+            body: "Test".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            c.send_with_copy(None, &outgoing).unwrap(),
+            SentCopy::SavedLocally
+        );
+        assert_eq!(store.names("sent-copy-").len(), 1);
+        drop(c);
+
+        let mut restarted = client(&user);
+        restarted.servers.smtp.port = 1; // No outgoing server during recovery.
+        restarted.keep_rows_in(&store);
+        *restarted.folders.lock().unwrap() = Some(Vec::new());
+        assert_eq!(restarted.retry_sent_copies(), Some(SentCopy::Confirmed));
+        assert_eq!(restarted.retry_sent_copies(), None);
+        assert!(store.names("sent-copy-").is_empty());
+        let (rows, _) = restarted.threads_page(View::Sent, None, 30, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].subject, "Recover this copy");
+        restarted
+            .with(true, |connection| {
+                let folder = restarted.folder(connection, Role::Sent)?.unwrap();
+                let mailbox = Client::select(connection, &folder.name)?;
+                assert_eq!(mailbox.exists, 1);
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// A message just sent comes with the next look for changes, also while IDLE listens

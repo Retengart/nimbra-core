@@ -710,7 +710,7 @@ pub struct OutgoingFile {
 
 /// A file's bytes as base64 text: as a list of numbers, the JSON a message being sent is
 /// kept as was 3.5 times their size. Reads that list too, from what was kept before.
-mod file_bytes {
+pub(crate) mod file_bytes {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use serde::de::{Error, SeqAccess, Visitor};
@@ -2476,6 +2476,19 @@ impl SearchCount {
     };
 }
 
+/// Filing after the server accepted a message. None of these outcomes calls for resending.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SentCopy {
+    /// The provider handles filing itself.
+    ProviderManaged,
+    /// Found by Message-ID or accepted by IMAP APPEND.
+    Confirmed,
+    /// Accepted, with the original kept in the account store for an IMAP-only retry.
+    SavedLocally,
+    /// Accepted for delivery, but the copy could not be confirmed.
+    Unconfirmed,
+}
+
 /// A connection to one account's mail, whichever provider it is with. Blocking: the app
 /// calls it from background threads. Ids (threads, messages, drafts, labels) are the
 /// provider's, and only ever handed back to the connection that gave them.
@@ -2752,6 +2765,18 @@ pub trait Provider: Send + Sync {
     fn send_saved_draft(&self, id: &str) -> Result<()>;
     fn delete_draft(&self, id: &str) -> Result<()>;
     fn send_message(&self, outgoing: &Outgoing) -> Result<()>;
+    /// On explicit reload of Sent, retry filing local copies only. None if there was no work.
+    fn retry_sent_copies(&self) -> Option<SentCopy> {
+        None
+    }
+    /// Submit once, reporting filing separately from a failure to submit.
+    fn send_with_copy(&self, draft: Option<&str>, outgoing: &Outgoing) -> Result<SentCopy> {
+        match draft {
+            Some(id) => self.send_draft(id, outgoing)?,
+            None => self.send_message(outgoing)?,
+        }
+        Ok(SentCopy::ProviderManaged)
+    }
     /// Deletes a thread for good; given a message row's id (`message_row_id`), only that
     /// message.
     fn delete_thread(&self, id: &str) -> Result<()>;

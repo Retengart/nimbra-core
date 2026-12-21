@@ -670,20 +670,31 @@ impl Provider for Delegated {
     /// From the account's own address; a draft kept in a shared mailbox is deleted there
     /// once sent.
     fn send_draft(&self, id: &str, outgoing: &Outgoing) -> Result<()> {
-        match self.route(id) {
-            Route::Own => self
-                .own
-                .send_draft(id, &*self.outgoing_for(None, outgoing)?),
-            _ => {
-                self.send_message(outgoing)?;
-                if let Err(error) = self.delete_draft(id)
-                    && !crate::mail::is_gone(&error)
-                {
-                    eprintln!("nimbra: a sent message's draft was left in a shared mailbox");
-                }
-                Ok(())
+        self.send_with_copy(Some(id), outgoing).map(|_| ())
+    }
+
+    fn retry_sent_copies(&self) -> Option<crate::mail::SentCopy> {
+        self.own.retry_sent_copies()
+    }
+
+    fn send_with_copy(
+        &self,
+        draft: Option<&str>,
+        outgoing: &Outgoing,
+    ) -> Result<crate::mail::SentCopy> {
+        let outgoing = self.outgoing_for(None, outgoing)?;
+        if let Some(id) = draft
+            && !matches!(self.route(id), Route::Own)
+        {
+            let copy = self.own.send_with_copy(None, &outgoing)?;
+            if let Err(error) = self.delete_draft(id)
+                && !crate::mail::is_gone(&error)
+            {
+                eprintln!("nimbra: a sent message's draft was left in a shared mailbox");
             }
+            return Ok(copy);
         }
+        self.own.send_with_copy(draft, &outgoing)
     }
 
     fn keep_as_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
