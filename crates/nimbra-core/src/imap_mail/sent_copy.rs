@@ -1,13 +1,58 @@
-//! The server already accepted the message. Recovery only touches IMAP, never SMTP.
+//! Keep the exact SMTP payload until filing is confirmed. Recovery never uses SMTP.
 use super::*;
 
 const PREFIX: &str = "sent-copy-";
+const RAW: &str = "sent-copy-raw-";
 
-#[derive(Serialize, Deserialize)]
+// The original recovery format was only written after acceptance.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 struct LocalCopy {
     message_id: String,
     #[serde(with = "crate::mail::file_bytes")]
     raw: Vec<u8>,
+}
+
+/// The claim prevents Reload from racing a submission or its first APPEND.
+struct Pending {
+    store: Arc<Store>,
+    name: String,
+    _claim: std::fs::File,
+}
+
+fn receipt(name: &str) -> String {
+    format!("ok-{name}")
+}
+
+fn clear(store: &Store, name: &str) {
+    store.remove(name);
+    store.remove(&receipt(name));
+}
+
+impl Pending {
+    fn prepare(store: Arc<Store>, raw: &[u8]) -> Result<Self> {
+        let name = format!("{RAW}{}", crate::mail::random_hex(16)?);
+        let claim = store
+            .claim(&name)
+            .context("could not reserve the Sent copy")?;
+        if let Err(error) = store.checkpoint_bytes(&name, raw) {
+            store.remove(&name);
+            return Err(error);
+        }
+        Ok(Self {
+            store,
+            name,
+            _claim: claim,
+        })
+    }
+
+    fn accepted(&self) -> bool {
+        self.store.checkpoint(&receipt(&self.name), &true).is_ok()
+    }
+
+    fn clear(&self) {
+        clear(&self.store, &self.name);
+    }
 }
 
 /// Only a successful negative search authorizes APPEND. A lost APPEND reply may
@@ -17,44 +62,81 @@ fn file_sent(
     mut search: impl FnMut() -> Result<bool>,
     append: impl FnOnce() -> Result<()>,
 ) -> SentCopy {
-    for attempt in 1..=SENT_LOOKS {
-        match search() {
-            Ok(true) => return SentCopy::Confirmed,
-            _ if attempt < SENT_LOOKS => continue,
-            _ if filed_by_graph => return SentCopy::ProviderManaged,
-            Err(_) => return SentCopy::Unconfirmed,
-            Ok(false) => break,
-        }
+    match look_for_copy(&mut search) {
+        Ok(true) => return SentCopy::Confirmed,
+        _ if filed_by_graph => return SentCopy::ProviderManaged,
+        Err(_) => return SentCopy::Unconfirmed,
+        Ok(false) => {}
     }
-    if append().is_ok() || (0..SENT_LOOKS).any(|_| matches!(search(), Ok(true))) {
+    if append().is_ok() || matches!(look_for_copy(search), Ok(true)) {
         SentCopy::Confirmed
     } else {
         SentCopy::Unconfirmed
     }
 }
 
+/// A slow IMAP request counts against the polling window. Never multiply a timeout by five.
+fn look_for_copy(mut search: impl FnMut() -> Result<bool>) -> Result<bool> {
+    let deadline = Instant::now() + SENT_LOOK_EVERY * SENT_LOOKS as u32;
+    for _ in 1..SENT_LOOKS {
+        let reply = search();
+        if matches!(reply, Ok(true)) || Instant::now() >= deadline {
+            return reply;
+        }
+    }
+    search()
+}
+
 impl Client {
-    pub(super) fn file_sent(&self, graph: bool, id: &str, message: &[u8]) -> SentCopy {
-        let copy = file_sent(
+    pub(super) fn submit_smtp(
+        &self,
+        id: &str,
+        raw: Vec<u8>,
+        recipients: &[String],
+    ) -> Result<SentCopy> {
+        if self.servers.is_gmail() {
+            self.send_over_smtp(&raw, recipients)?;
+            crate::mail::delivered();
+            return Ok(SentCopy::ProviderManaged);
+        }
+        let store = self.store.lock().unwrap().clone();
+        let pending = store
+            .map(|store| Pending::prepare(store, &raw))
+            .transpose()?;
+        if let Err(error) = self.send_over_smtp(&raw, recipients) {
+            if let Some(record) = pending {
+                record.clear();
+            }
+            return Err(error);
+        }
+        // A failed receipt write must never turn SMTP acceptance into a send error.
+        let saved = pending.as_ref().is_some_and(Pending::accepted);
+        crate::mail::delivered();
+        let result = self.file_sent(false, id, &raw);
+        if result == SentCopy::Confirmed {
+            if let Some(record) = pending {
+                record.clear();
+            }
+            return Ok(result);
+        }
+        if saved {
+            eprintln!("nimbra: SMTP accepted the message, Sent unconfirmed, copy kept locally");
+            Ok(SentCopy::SavedLocally)
+        } else {
+            eprintln!("nimbra: SMTP accepted the message, Sent recovery unavailable");
+            Ok(SentCopy::Unconfirmed)
+        }
+    }
+
+    pub(super) fn file_sent(&self, graph: bool, id: &str, raw: &[u8]) -> SentCopy {
+        file_sent(
             graph,
             || {
                 std::thread::sleep(SENT_LOOK_EVERY);
                 self.in_sent(id)
             },
-            || self.append_sent(id, &crate::mail::without_bcc(message)),
-        );
-        if copy != SentCopy::Unconfirmed {
-            return copy;
-        }
-        let store = self.store.lock().unwrap().clone();
-        if let Some(store) = store
-            && keep_copy(&store, id, message).is_ok()
-        {
-            eprintln!("nimbra: SMTP accepted the message, Sent unconfirmed, copy kept locally");
-            return SentCopy::SavedLocally;
-        }
-        eprintln!("nimbra: SMTP accepted the message, Sent unconfirmed, local copy unavailable");
-        SentCopy::Unconfirmed
+            || self.append_sent(id, raw),
+        )
     }
 
     fn append_sent(&self, id: &str, raw: &[u8]) -> Result<()> {
@@ -77,23 +159,12 @@ impl Client {
             },
             |id, raw| self.append_sent(id, raw),
         );
-        if result == Some(SentCopy::Confirmed) {
+        if result.is_some() && !refresh {
             self.writes.fetch_add(1, Ordering::Relaxed);
             self.index_sent();
         }
         result
     }
-}
-
-fn keep_copy(store: &Store, id: &str, message: &[u8]) -> Result<()> {
-    let name = format!("{PREFIX}{}", crate::mail::random_hex(16)?);
-    store.save(
-        &name,
-        &LocalCopy {
-            message_id: id.into(),
-            raw: crate::mail::without_bcc(message),
-        },
-    )
 }
 
 fn recover(
@@ -107,30 +178,38 @@ fn recover(
         let Some(_claim) = store.claim(&name) else {
             continue;
         };
-        let Some(copy) = store.load::<LocalCopy>(&name) else {
+        let staged = name.starts_with(RAW);
+        let copy = if staged {
+            store.load_bytes(&name).and_then(|raw| {
+                Some(LocalCopy {
+                    message_id: header_message_id(&raw)?,
+                    raw,
+                })
+            })
+        } else {
+            store
+                .load::<LocalCopy>(&name)
+                .filter(|copy| header_message_id(&copy.raw).as_ref() == Some(&copy.message_id))
+        };
+        let Some(copy) = copy else {
             result = Some(SentCopy::Unconfirmed);
             continue;
         };
         let id = &copy.message_id;
-        // A missing or mismatched Message-ID cannot rule out an earlier successful APPEND.
-        if header_message_id(&copy.raw).as_ref() != Some(id) {
-            result = Some(SentCopy::Unconfirmed);
-            continue;
-        }
+        let accepted = !staged || store.load::<bool>(&receipt(&name)) == Some(true);
         let filed = match search(id) {
             Ok(true) => true,
-            Ok(false) => append(id, &copy.raw).is_ok(),
-            Err(_) => false,
+            Ok(false) if accepted => append(id, &copy.raw).is_ok(),
+            _ => false,
         };
-        if !filed {
-            return Some(if result == Some(SentCopy::Unconfirmed) {
-                SentCopy::Unconfirmed
-            } else {
-                SentCopy::SavedLocally
-            });
+        if filed {
+            clear(store, &name);
+            result.get_or_insert(SentCopy::Confirmed);
+        } else if !accepted {
+            result = Some(SentCopy::Unconfirmed);
+        } else if result != Some(SentCopy::Unconfirmed) {
+            result = Some(SentCopy::SavedLocally);
         }
-        store.remove(&name);
-        result.get_or_insert(SentCopy::Confirmed);
     }
     result
 }
@@ -140,6 +219,100 @@ mod tests {
     use super::*;
     const ID: &str = "<unique@example.org>";
     const MAIL: &[u8] = b"Message-ID: <unique@example.org>\r\nBcc: private@example.org\r\nSubject: report\r\n\r\nbody\r\n";
+
+    fn keep_copy(store: &Store, id: &str, message: &[u8]) -> Result<()> {
+        let name = format!("{PREFIX}{}", crate::mail::random_hex(16)?);
+        store.save(
+            &name,
+            &LocalCopy {
+                message_id: id.into(),
+                raw: crate::mail::without_bcc(message),
+            },
+        )
+    }
+
+    fn prepared(store: &Arc<Store>, id: &str) -> Pending {
+        let raw = format!("Message-ID: {id}\r\n\r\nbody");
+        Pending::prepare(store.clone(), raw.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn raw_mime_survives_storage_and_reload_byte_for_byte() {
+        let store = Arc::new(Store::temp());
+        let raw = b"Message-ID: <unique@example.org>\r\n\r\n\xff\x00\r\n";
+        let pending = Pending::prepare(store.clone(), raw).unwrap();
+        assert!(pending.accepted());
+        drop(pending);
+        assert_eq!(
+            recover(
+                &store,
+                |_| Ok(false),
+                |id, bytes| {
+                    assert_eq!(id, ID);
+                    assert_eq!(bytes, raw);
+                    Ok(())
+                }
+            ),
+            Some(SentCopy::Confirmed)
+        );
+    }
+
+    #[test]
+    fn interruption_before_smtp_acceptance_never_creates_a_sent_message() {
+        let store = Arc::new(Store::temp());
+        let pending = prepared(&store, ID);
+        assert_eq!(
+            recover(
+                &store,
+                |_| panic!("still sending"),
+                |_, _| panic!("duplicate")
+            ),
+            None
+        );
+        drop(pending);
+        assert_eq!(
+            recover(&store, |_| Ok(false), |_, _| panic!("no receipt")),
+            Some(SentCopy::Unconfirmed)
+        );
+        assert_eq!(
+            recover(&store, |_| Ok(true), |_, _| panic!("already filed")),
+            Some(SentCopy::Confirmed)
+        );
+        assert!(store.names(PREFIX).is_empty());
+    }
+
+    #[test]
+    fn a_failed_copy_does_not_block_recovery_of_other_messages() {
+        let (store, release) = Store::temp_held();
+        drop(release);
+        for id in [ID, "<second@example.org>"] {
+            let pending = prepared(&store, id);
+            assert!(pending.accepted());
+        }
+        let reopened = Store::temp_like(&store);
+        let mut writes = 0;
+        let result = recover(
+            &reopened,
+            |_| Ok(false),
+            |_, _| {
+                writes += 1;
+                if writes == 1 {
+                    bail!("first rejected");
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(writes, 2);
+        assert_eq!(result, Some(SentCopy::SavedLocally));
+        assert_eq!(reopened.names(PREFIX).len(), 1);
+        assert_eq!(reopened.names("ok-sent-copy-").len(), 1);
+        assert_eq!(
+            recover(&reopened, |_| Ok(false), |_, _| Ok(())),
+            Some(SentCopy::Confirmed)
+        );
+        assert!(reopened.names(PREFIX).is_empty());
+        assert!(reopened.names("ok-sent-copy-").is_empty());
+    }
 
     #[test]
     fn search_errors_are_not_evidence_of_a_copy_or_permission_to_append() {

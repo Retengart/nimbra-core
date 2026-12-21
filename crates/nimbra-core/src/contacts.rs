@@ -810,6 +810,9 @@ impl<P: Provider> Provider for Learning<P> {
     fn send_saved_draft(&self, id: &str) -> Result<()> {
         self.inner.send_saved_draft(id)
     }
+    fn send_saved_with_copy(&self, id: &str) -> Result<crate::mail::SentCopy> {
+        self.inner.send_saved_with_copy(id)
+    }
     fn delete_draft(&self, id: &str) -> Result<()> {
         self.inner.delete_draft(id)
     }

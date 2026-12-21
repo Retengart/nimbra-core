@@ -1839,14 +1839,14 @@ fn send_microsoft(
     access: &dyn crate::graph::Bearer,
     deadline: Option<Instant>,
     message: &[u8],
-    smtp: impl FnOnce(&[u8]) -> Result<()>,
+    smtp: impl FnOnce(Vec<u8>) -> Result<()>,
 ) -> Result<bool> {
     use crate::graph::Unsent;
     let unsent = match crate::graph::send_mail(access, message, deadline)? {
         Ok(()) => return Ok(true),
         Err(unsent) => unsent,
     };
-    smtp(&crate::mail::without_bcc(message)).map_err(|error| {
+    smtp(crate::mail::without_bcc(message)).map_err(|error| {
         if !error.is::<crate::smtp::TurnedOff>() {
             return error;
         }
@@ -6167,26 +6167,38 @@ impl Client {
     /// Microsoft Graph, which takes the recipients from it and files it in Sent Items
     /// (`send_microsoft`); SMTP gets it without, and `recipients` has everyone. A saved
     /// draft sent as it is (`send_saved_draft`) keeps the From it was saved with.
-    fn deliver(&self, message: &[u8], recipients: &[String], message_id: &str) -> Result<SentCopy> {
-        let smtp = |raw: &[u8]| self.send_over_smtp(raw, recipients);
-        let filed_by_graph = match &self.credential {
+    fn deliver(
+        &self,
+        message: &[u8],
+        recipients: &[String],
+        message_id: &str,
+        draft: Option<&str>,
+    ) -> Result<SentCopy> {
+        let copy = match &self.credential {
             Credential::Microsoft(tokens) if !self.servers.smtp_has_own_login() => {
                 let access = crate::graph::SendAccess(tokens);
-                send_microsoft(&access, tokens.deadline(), message, smtp)?
+                let mut copy = SentCopy::ProviderManaged;
+                if send_microsoft(&access, tokens.deadline(), message, |raw| {
+                    copy = self.submit_smtp(message_id, raw, recipients)?;
+                    Ok(())
+                })? {
+                    crate::mail::delivered();
+                    copy = self.file_sent(true, message_id, message);
+                }
+                copy
             }
-            _ => {
-                smtp(&crate::mail::without_bcc(message))?;
-                false
-            }
+            _ => self.submit_smtp(message_id, crate::mail::without_bcc(message), recipients)?,
         };
         self.writes.fetch_add(1, Ordering::Relaxed);
-        crate::mail::delivered();
-        // Gmail files what goes through its SMTP server in Sent Mail itself.
-        if self.servers.is_gmail() {
-            return Ok(SentCopy::ProviderManaged);
+        if !self.servers.is_gmail() {
+            self.index_sent();
         }
-        let copy = self.file_sent(filed_by_graph, message_id, message);
-        self.index_sent();
+        if let Some(id) = draft
+            && let Err(error) = self.delete_draft(id)
+            && !crate::mail::is_gone(&error)
+        {
+            eprintln!("nimbra: a sent message's draft was left in Drafts");
+        }
         Ok(copy)
     }
 
@@ -7179,6 +7191,10 @@ impl Provider for Client {
     }
 
     fn send_saved_draft(&self, id: &str) -> Result<()> {
+        self.send_saved_with_copy(id).map(|_| ())
+    }
+
+    fn send_saved_with_copy(&self, id: &str) -> Result<SentCopy> {
         let raw = self.raw(id).map_err(crate::mail::before_sending)?;
         let draft = crate::mime::draft(&raw, id, id, "", &self.keys())
             .ok_or_else(|| anyhow!("That draft could not be read."))
@@ -7186,7 +7202,7 @@ impl Provider for Client {
         // A draft asking for S/MIME was saved for its writer alone (`smime::seal`): it is
         // sealed for its recipients now.
         if draft.protection.any() {
-            return self.send_draft(id, &Outgoing::from(&draft));
+            return self.send_with_copy(Some(id), &Outgoing::from(&draft));
         }
         let mut recipients = Vec::new();
         for list in [&draft.to, &draft.cc, &draft.bcc] {
@@ -7203,13 +7219,7 @@ impl Provider for Client {
                 (message.into(), id)
             }
         };
-        self.deliver(&raw, &recipients, &message_id)?;
-        if let Err(error) = self.delete_draft(id)
-            && !crate::mail::is_gone(&error)
-        {
-            eprintln!("nimbra: a sent message's draft was left in Drafts");
-        }
-        Ok(())
+        self.deliver(&raw, &recipients, &message_id, Some(id))
     }
 
     fn delete_draft(&self, id: &str) -> Result<()> {
@@ -7237,14 +7247,7 @@ impl Provider for Client {
             .to_rfc822_with_bcc_from(&from, &message_id, false, &extra, &self.keys())
             .map_err(crate::mail::before_sending)?;
         let recipients: Vec<String> = to.into_iter().chain(cc).chain(bcc).collect();
-        let copy = self.deliver(&message, &recipients, &message_id)?;
-        if let Some(id) = draft
-            && let Err(error) = self.delete_draft(id)
-            && !crate::mail::is_gone(&error)
-        {
-            eprintln!("nimbra: a sent message's draft was left in Drafts");
-        }
-        Ok(copy)
+        self.deliver(&message, &recipients, &message_id, draft)
     }
 
     fn empty_bin(&self, bin: crate::mail::Bin) -> Result<usize> {
@@ -16719,7 +16722,7 @@ mod tests {
     ) -> (Result<bool>, Option<Vec<u8>>) {
         let given = std::cell::RefCell::new(None);
         let result = send_microsoft(&access, None, message, |raw| {
-            *given.borrow_mut() = Some(raw.to_vec());
+            *given.borrow_mut() = Some(raw);
             smtp()
         });
         (result, given.into_inner())
@@ -17871,6 +17874,84 @@ mod live {
         let state = c.state.lock().unwrap();
         let archive = &state.folders["Archive"];
         assert!(!sweep_due(archive, now_secs()), "{:?}", archive.swept);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_scheduled_draft_recovers_only_the_copy_when_sent_was_missing() {
+        use crate::scheduled::{self, Outcome, Scheduled};
+        let user = format!("scheduled{}@example.org", std::process::id());
+        let c = client(&user);
+        let store = Arc::new(Store::temp());
+        c.keep_rows_in(&store);
+        let outgoing = Outgoing {
+            to: "bo@example.com".into(),
+            subject: "Scheduled recovery".into(),
+            body: "Test".into(),
+            ..Default::default()
+        };
+        let saved = c.save_draft(None, &outgoing).unwrap();
+        scheduled::add(
+            &store,
+            Scheduled {
+                draft_id: saved.id.clone(),
+                at_ms: 0,
+                subject: outgoing.subject,
+                account: None,
+            },
+        )
+        .unwrap();
+        c.folders
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .retain(|f| f.role != Role::Sent);
+        assert_eq!(
+            scheduled::send(&store, &c, &saved.id),
+            Some(Outcome::Sent(SentCopy::SavedLocally))
+        );
+        assert_eq!(scheduled::send(&store, &c, &saved.id), None);
+        drop(c);
+        let mut restarted = client(&user);
+        restarted.servers.smtp.port = 1;
+        restarted.keep_rows_in(&store);
+        assert_eq!(restarted.retry_sent_copies(), Some(SentCopy::Confirmed));
+        assert_eq!(restarted.retry_sent_copies(), None);
+        let (rows, _) = restarted.threads_page(View::Sent, None, 30, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].subject, "Scheduled recovery");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_interrupted_after_smtp_acceptance_recovers_before_the_first_imap_check() {
+        let user = format!("interrupted{}@example.org", std::process::id());
+        let (store, release) = Store::temp_held();
+        drop(release);
+        let c = client(&user);
+        c.keep_rows_in(&store);
+        let outgoing = Outgoing {
+            to: "bo@example.com".into(),
+            subject: "Accepted before filing".into(),
+            body: "Test".into(),
+            ..Default::default()
+        };
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::mail::when_delivered(|| panic!("stop before IMAP"), || c.send_message(&outgoing))
+        }));
+        assert!(interrupted.is_err());
+        drop(c);
+        let reopened = Arc::new(Store::temp_like(&store));
+        assert_eq!(reopened.names("ok-sent-copy-").len(), 1);
+        let mut restarted = client(&user);
+        restarted.servers.smtp.port = 1;
+        restarted.keep_rows_in(&reopened);
+        assert_eq!(restarted.retry_sent_copies(), Some(SentCopy::Confirmed));
+        assert_eq!(restarted.retry_sent_copies(), None);
+        let (rows, _) = restarted.threads_page(View::Sent, None, 30, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].subject, "Accepted before filing");
     }
 
     #[test]

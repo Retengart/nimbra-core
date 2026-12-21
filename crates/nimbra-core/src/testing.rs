@@ -91,6 +91,14 @@ pub struct Fake {
 }
 
 impl Fake {
+    fn filing_result(&self) -> crate::mail::SentCopy {
+        if self.sent_copy_missing.load(Ordering::SeqCst) {
+            crate::mail::SentCopy::SavedLocally
+        } else {
+            crate::mail::SentCopy::ProviderManaged
+        }
+    }
+
     pub fn new(email: &str) -> Arc<Self> {
         Arc::new(Fake {
             email: email.to_string(),
@@ -646,11 +654,11 @@ impl Provider for Fake {
             Some(id) => self.send_draft(id, outgoing)?,
             None => self.send_message(outgoing)?,
         }
-        Ok(if self.sent_copy_missing.load(Ordering::SeqCst) {
-            crate::mail::SentCopy::SavedLocally
-        } else {
-            crate::mail::SentCopy::ProviderManaged
-        })
+        Ok(self.filing_result())
+    }
+    fn send_saved_with_copy(&self, id: &str) -> Result<crate::mail::SentCopy> {
+        self.send_saved_draft(id)?;
+        Ok(self.filing_result())
     }
     fn send_message(&self, outgoing: &Outgoing) -> Result<()> {
         self.online()?;

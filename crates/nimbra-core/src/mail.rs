@@ -2763,6 +2763,11 @@ pub trait Provider: Send + Sync {
     }
     /// Sends a draft as it is saved.
     fn send_saved_draft(&self, id: &str) -> Result<()>;
+    /// A scheduled draft has the same filing guarantees as an immediate submission.
+    fn send_saved_with_copy(&self, id: &str) -> Result<SentCopy> {
+        self.send_saved_draft(id)?;
+        Ok(SentCopy::ProviderManaged)
+    }
     fn delete_draft(&self, id: &str) -> Result<()>;
     fn send_message(&self, outgoing: &Outgoing) -> Result<()>;
     /// On explicit reload of Sent, retry filing local copies only. None if there was no work.

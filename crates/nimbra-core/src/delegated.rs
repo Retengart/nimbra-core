@@ -718,9 +718,13 @@ impl Provider for Delegated {
     }
 
     fn send_saved_draft(&self, id: &str) -> Result<()> {
+        self.send_saved_with_copy(id).map(|_| ())
+    }
+
+    fn send_saved_with_copy(&self, id: &str) -> Result<crate::mail::SentCopy> {
         match self.route(id) {
-            Route::Own => self.own.send_saved_draft(id),
-            _ => self.send_draft(id, &Outgoing::from(&self.draft(id)?)),
+            Route::Own => self.own.send_saved_with_copy(id),
+            _ => self.send_with_copy(Some(id), &Outgoing::from(&self.draft(id)?)),
         }
     }
 

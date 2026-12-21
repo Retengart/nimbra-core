@@ -443,9 +443,32 @@ impl Store {
         holding(&self.key(name), || self.write(name, value))
     }
 
+    /// Do not start a submission until the recovery record has reached disk.
+    pub(crate) fn checkpoint<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        self.wait_for_writer(name, None);
+        holding(&self.key(name), || self.write_record(name, value, true))
+    }
+
     fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        self.write_record(name, value, false)
+    }
+
+    fn write_record<T: Serialize>(&self, name: &str, value: &T, durable: bool) -> Result<()> {
+        self.write_bytes(name, serde_json::to_vec(value)?, durable)
+    }
+
+    /// MIME is already encoded. Avoid a second base64 layer and its intermediate buffers.
+    pub(crate) fn checkpoint_bytes(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.wait_for_writer(name, None);
+        holding(&self.key(name), || {
+            let mut buffer = Vec::with_capacity(bytes.len() + self.cipher.algorithm().tag_len());
+            buffer.extend_from_slice(bytes);
+            self.write_bytes(name, buffer, true)
+        })
+    }
+
+    fn write_bytes(&self, name: &str, mut sealed: Vec<u8>, durable: bool) -> Result<()> {
         let path = self.path(name)?;
-        let mut sealed = serde_json::to_vec(value)?;
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|e| anyhow!("no secure random source: {e}"))?;
         // The record name is bound in as associated data, so one record cannot be swapped
@@ -457,18 +480,34 @@ impl Store {
                 &mut sealed,
             )
             .map_err(|_| anyhow!("encrypting the mail store failed"))?;
-        let mut file = Vec::with_capacity(1 + nonce.len() + sealed.len());
-        file.push(FORMAT);
-        file.extend_from_slice(&nonce);
-        file.extend_from_slice(&sealed);
         // A temporary file of its own: two writes of a record never share one.
         let temp = path.with_extension(format!("{}.tmp", random_suffix()?));
-        let written = std::fs::write(&temp, &file)
-            .and_then(|()| {
-                restrict(&temp, 0o600);
-                std::fs::rename(&temp, &path)
-            })
-            .context("writing the mail store");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut output = options
+            .open(&temp)
+            .context("creating the mail store record")?;
+        let written = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut header = [0; 13];
+            header[0] = FORMAT;
+            header[1..].copy_from_slice(&nonce);
+            output.write_all(&header)?;
+            output.write_all(&sealed)?;
+            if durable {
+                output.sync_all()?;
+            }
+            drop(output);
+            std::fs::rename(&temp, &path)?;
+            #[cfg(unix)]
+            if durable {
+                std::fs::File::open(&self.dir)?.sync_all()?;
+            }
+            Ok(())
+        })()
+        .context("writing the mail store");
         if written.is_err() {
             let _ = std::fs::remove_file(&temp);
         }
@@ -486,6 +525,15 @@ impl Store {
     }
 
     fn read<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
+        self.read_record(name, |bytes| serde_json::from_slice(bytes).ok())
+    }
+
+    pub(crate) fn load_bytes(&self, name: &str) -> Option<Vec<u8>> {
+        self.wait_for_writer(name, Some(READ_WAIT)).then_some(())?;
+        self.read_record(name, |bytes| Some(bytes.to_vec()))
+    }
+
+    fn read_record<T>(&self, name: &str, decode: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
         let mut file = std::fs::read(self.path(name).ok()?).ok()?;
         if file.len() < 13 || file[0] != FORMAT {
             return None;
@@ -495,7 +543,7 @@ impl Store {
             .cipher
             .open_within(nonce, Aad::from(name.as_bytes()), &mut file, 13..)
             .ok()?;
-        serde_json::from_slice(plain).ok()
+        decode(plain)
     }
 
     /// Numbers a copy that is about to be saved in the background, for `save_newest`.
@@ -526,11 +574,20 @@ impl Store {
         name: &str,
         change: impl FnOnce(&mut T),
     ) -> Result<T> {
+        self.update_record(name, change, false)
+    }
+
+    pub(crate) fn update_record<T: Serialize + DeserializeOwned + Default>(
+        &self,
+        name: &str,
+        change: impl FnOnce(&mut T),
+        durable: bool,
+    ) -> Result<T> {
         self.wait_for_writer(name, None);
         holding(&self.key(name), || {
             let mut value: T = self.read(name).unwrap_or_default();
             change(&mut value);
-            self.write(name, &value)?;
+            self.write_record(name, &value, durable)?;
             Ok(value)
         })
     }
@@ -794,6 +851,10 @@ impl Store {
                 }
             }
         }
+    }
+
+    pub(crate) fn has_record(&self, name: &str) -> Result<bool> {
+        Ok(self.path(name)?.try_exists()?)
     }
 
     fn path(&self, name: &str) -> Result<PathBuf> {
@@ -1204,6 +1265,24 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(store.load::<u32>("meta"), Some(4));
         std::fs::remove_dir_all(&store.dir).unwrap();
+    }
+
+    #[test]
+    fn binary_checkpoints_use_the_same_record_binding_and_permissions() {
+        let store = Store::temp();
+        let data = b"synthetic mail body kept locally";
+        store.checkpoint_bytes("original", data).unwrap();
+        let original = store.path("original").unwrap();
+        let file = std::fs::read(&original).unwrap();
+        assert!(!file.windows(data.len()).any(|part| part == data));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(original.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        assert_eq!(store.load_bytes("original").unwrap(), data);
+        std::fs::copy(original, store.path("other").unwrap()).unwrap();
+        assert!(store.load_bytes("other").is_none());
     }
 
     #[test]

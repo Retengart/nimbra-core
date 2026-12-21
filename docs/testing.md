@@ -11,6 +11,9 @@ mailbox or the Keychain (the FFI tests use an in-memory one and a temporary fold
 
 To check SMTP acceptance and IMAP filing separately with the local servers below, run
 `cargo test -p nimbra-core --lib live_submission_with_sent -- --ignored` with `NIMBRA_TEST_CA` set.
+For the scheduled and interrupted cases, also run the filters `live_scheduled_draft_recovers`
+and `live_interrupted_after_smtp_acceptance`. Each should add one message to Mailpit.
+
 The test submits one synthetic message with no recognized Sent folder, rebuilds the client with
 SMTP unavailable, then reloads Sent twice. It checks both the listed thread and the IMAP message
 count. Mailpit should have received exactly one new message.
