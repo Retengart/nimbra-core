@@ -274,6 +274,17 @@ pub fn catch_up(
     queue: &[Arc<Job>],
     stuck: &mut Stuck,
 ) -> anyhow::Result<CaughtUp> {
+    catch_up_with_report(client, changes, queue, stuck).map(|(done, _)| done)
+}
+
+/// Like `catch_up`, with the most serious filing warning from the accepted messages.
+pub fn catch_up_with_report(
+    client: &mail::Client,
+    changes: &[(String, Action)],
+    queue: &[Arc<Job>],
+    stuck: &mut Stuck,
+) -> anyhow::Result<(CaughtUp, Option<mail::SentCopy>)> {
+    let mut warning = None;
     // Is the server reachable again?
     client.profile()?;
     let mut done = CaughtUp::default();
@@ -283,7 +294,7 @@ pub fn catch_up(
             match result {
                 Err(error) if error.is::<mail::Offline>() => {
                     if !stuck.stopped(&done, &error) {
-                        return Ok(done);
+                        return Ok((done, warning));
                     }
                     stuck.clear();
                     done.changes += 1;
@@ -292,29 +303,36 @@ pub fn catch_up(
                 // The server answered but said to slow down, or had no room for the
                 // request: it stays queued for the next pass, never counted as stuck (that
                 // is not this change's fault) and never dropped.
-                Err(error) if mail::retry_later(&error) => return Ok(done),
+                Err(error) if mail::retry_later(&error) => return Ok((done, warning)),
                 // Anything else (the thread is gone, say) is dropped.
                 _ => done.changes += 1,
             }
         }
     }
     for job in queue {
-        match job.send() {
+        match job.send_with_copy(|| {}) {
             None => {}
-            Some(Ok(())) => done.sent += 1,
+            Some(Ok(copy)) => {
+                done.sent += 1;
+                if copy == mail::SentCopy::Unconfirmed
+                    || (copy == mail::SentCopy::SavedLocally && warning.is_none())
+                {
+                    warning = Some(copy);
+                }
+            }
             Some(Err(error)) => {
                 let unsure = match job.stage() {
                     // The server had no room for it: it waits for the next pass, not
                     // counted as stuck.
-                    Stage::Held if error.is::<mail::Busy>() => return Ok(done),
+                    Stage::Held if error.is::<mail::Busy>() => return Ok((done, warning)),
                     // Still offline, unless the server answered and this never goes.
                     Stage::Held => {
                         if !stuck.stopped(&done, &error) {
-                            return Ok(done);
+                            return Ok((done, warning));
                         }
                         // To Drafts, or it waits on: never lost.
                         if !job.to_drafts() {
-                            return Ok(done);
+                            return Ok((done, warning));
                         }
                         stuck.clear();
                         done.kept.push((job.subject(), false, true));
@@ -327,7 +345,7 @@ pub fn catch_up(
         }
     }
     stuck.clear();
-    Ok(done)
+    Ok((done, warning))
 }
 
 /// The offline queue read from a store, without the `caught_up` changes at its start that
@@ -709,6 +727,37 @@ mod tests {
         assert_eq!(job.stage(), Stage::Over);
         assert_eq!(fake.sent.lock().unwrap().len(), 1);
         assert!(fake.drafts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unfiled_message_leaves_the_queue_without_resubmission() {
+        let fake = crate::testing::Fake::new("me@example.com");
+        fake.sent_copy_missing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let store = Arc::new(Store::temp());
+        let mail = QueuedMail {
+            draft_id: None,
+            outgoing: mail::Outgoing {
+                to: "ana@example.com".into(),
+                ..Default::default()
+            },
+        };
+        let job = Job::new("me".into(), 1, fake.clone(), Some(store.clone()), mail).unwrap();
+        let mut stuck = Stuck::default();
+        for count in [1, 0] {
+            let (done, warning) =
+                catch_up_with_report(&*fake, &[], std::slice::from_ref(&job), &mut stuck).unwrap();
+            assert_eq!(done.sent, count);
+            assert_eq!(
+                warning,
+                (count == 1).then_some(mail::SentCopy::SavedLocally)
+            );
+            assert_eq!(job.stage(), Stage::Over);
+            assert!(done.kept.is_empty());
+        }
+        assert_eq!(fake.sent.lock().unwrap().len(), 1);
+        assert!(fake.drafts.lock().unwrap().is_empty());
+        assert!(store.names("sending-").is_empty());
     }
 
     #[test]

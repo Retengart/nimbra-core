@@ -26,6 +26,16 @@ pub enum Outcome {
     Gone,
 }
 
+#[derive(Debug, PartialEq)]
+pub enum SendReport {
+    Sent(mail::SentCopy),
+    /// A previous submission may have reached the server. Never submit the draft again automatically.
+    Unknown,
+    NotSaved,
+    /// Its draft is gone: sent already, or deleted.
+    Gone,
+}
+
 pub fn list(store: &Store) -> Vec<Scheduled> {
     store.load(LIST).unwrap_or_default()
 }
@@ -52,34 +62,78 @@ pub fn add_soon(
 
 /// Takes one off the list without sending it (its draft stays). Blocking.
 pub fn remove(store: &Store, draft_id: &str) -> anyhow::Result<()> {
-    store.update(LIST, |list: &mut Vec<Scheduled>| {
-        list.retain(|kept| kept.draft_id != draft_id);
-    })?;
+    // Commit list removal before releasing the on-disk submission marker.
+    store.update_record(
+        LIST,
+        |list: &mut Vec<Scheduled>| {
+            list.retain(|kept| kept.draft_id != draft_id);
+        },
+        true,
+    )?;
     Ok(())
 }
 
 /// Sends one, unless someone else is on it or has sent it. `None`: nothing came of it.
 /// Blocking.
 pub fn send(store: &Store, client: &mail::Client, draft_id: &str) -> Option<Outcome> {
+    send_with_report(store, client, draft_id).and_then(SendReport::completed)
+}
+
+impl SendReport {
+    /// Legacy callers, including the Swift bridge, treat every Some as sent or gone.
+    fn completed(self) -> Option<Outcome> {
+        match self {
+            Self::Sent(_) => Some(Outcome::Sent),
+            Self::Gone => Some(Outcome::Gone),
+            Self::Unknown | Self::NotSaved => None,
+        }
+    }
+}
+
+/// Like `send`, with separate outcomes for filing and an interrupted submission.
+pub fn send_with_report(
+    store: &Store,
+    client: &mail::Client,
+    draft_id: &str,
+) -> Option<SendReport> {
+    send_once(store, draft_id, || client.send_saved_with_copy(draft_id))
+}
+
+fn send_once(
+    store: &Store,
+    draft_id: &str,
+    submit: impl FnOnce() -> anyhow::Result<mail::SentCopy>,
+) -> Option<SendReport> {
     let name = claim_name(draft_id);
     let _claim = store.claim(&name)?;
-    if !list(store).iter().any(|item| item.draft_id == draft_id) {
-        store.remove(&name);
-        return None;
-    }
-    let outcome = match client.send_saved_draft(draft_id) {
-        Ok(()) => Outcome::Sent,
-        Err(error) if mail::is_gone(&error) => Outcome::Gone,
-        // Tried again on a later check. That cannot send it twice: sending uses the draft up.
-        Err(_) => return None,
+    let item = list(store)
+        .into_iter()
+        .find(|item| item.draft_id == draft_id)?;
+    // A crash between submission and list removal must not schedule a second submission.
+    let outcome = match store.has_record(&name) {
+        Ok(true) => SendReport::Unknown,
+        Err(_) => return Some(SendReport::NotSaved),
+        Ok(false) => {
+            if store.checkpoint(&name, &item.at_ms).is_err() {
+                store.remove(&name);
+                return Some(SendReport::NotSaved);
+            }
+            match submit() {
+                Ok(copy) => SendReport::Sent(copy),
+                Err(error) if error.is::<mail::MayHaveArrived>() => SendReport::Unknown,
+                Err(error) if mail::is_gone(&error) => SendReport::Gone,
+                Err(_) => {
+                    store.remove(&name);
+                    return None;
+                }
+            }
+        }
     };
-    let taken_out = store.update(LIST, |list: &mut Vec<Scheduled>| {
-        list.retain(|item| item.draft_id != draft_id);
-    });
-    if taken_out.is_err() {
+    if remove(store, draft_id).is_ok() {
+        store.remove(&name);
+    } else {
         eprintln!("nimbra: could not save the send-later list");
     }
-    store.remove(&name);
     Some(outcome)
 }
 
@@ -138,10 +192,115 @@ pub fn next_due(store: &Store) -> Option<i64> {
 }
 
 fn claim_name(draft_id: &str) -> String {
-    let id: String = draft_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(48)
-        .collect();
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(draft_id.as_bytes());
+    let id: String = hash[..16].iter().map(|b| format!("{b:02x}")).collect();
     format!("due-{id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queued() -> Store {
+        let store = Store::temp();
+        add(
+            &store,
+            Scheduled {
+                draft_id: "draft".into(),
+                at_ms: 10,
+                subject: String::new(),
+                account: None,
+            },
+        )
+        .unwrap();
+        store
+    }
+
+    #[test]
+    fn only_sent_or_gone_drafts_are_reported_as_completed_to_legacy_callers() {
+        assert_eq!(SendReport::NotSaved.completed(), None);
+        assert_eq!(SendReport::Unknown.completed(), None);
+        assert_eq!(SendReport::Gone.completed(), Some(Outcome::Gone));
+        assert_eq!(
+            SendReport::Sent(mail::SentCopy::SavedLocally).completed(),
+            Some(Outcome::Sent)
+        );
+
+        let store = queued();
+        store.checkpoint(&claim_name("draft"), &10).unwrap();
+        let fake = crate::testing::Fake::new("me@example.org");
+        assert_eq!(send(&store, &*fake, "draft"), None);
+        assert!(fake.sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lost_smtp_reply_is_never_retried_even_if_the_connection_went_offline() {
+        let store = queued();
+        let outcome = send_once(&store, "draft", || {
+            Err(anyhow::anyhow!(mail::Offline).context(mail::MayHaveArrived))
+        });
+        assert_eq!(outcome, Some(SendReport::Unknown));
+        assert_eq!(send_once(&store, "draft", || panic!("duplicate")), None);
+    }
+
+    #[test]
+    fn a_background_account_reports_the_copy_instead_of_silently_discarding_it() {
+        use crate::mail::Provider;
+        use std::sync::atomic::Ordering;
+        let fake = crate::testing::Fake::new("me@example.org");
+        fake.sent_copy_missing.store(true, Ordering::SeqCst);
+        let draft = fake.save_draft(None, &mail::Outgoing::default()).unwrap();
+        let store = Store::temp();
+        add(
+            &store,
+            Scheduled {
+                draft_id: draft.id,
+                at_ms: 10,
+                subject: String::new(),
+                account: None,
+            },
+        )
+        .unwrap();
+        let client: std::sync::Arc<mail::Client> = fake.clone();
+        let connected = std::collections::HashMap::from([("away".to_string(), client)]);
+        let mut outcomes = Vec::new();
+        for _ in 0..2 {
+            crate::snooze::carry_out_due_with_report(
+                "away",
+                &store,
+                &connected,
+                || (),
+                |outcome| outcomes.push(outcome),
+            );
+        }
+        assert_eq!(outcomes, [SendReport::Sent(mail::SentCopy::SavedLocally)]);
+        assert_eq!(fake.sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn interrupted_submission_is_taken_off_the_schedule() {
+        let store = queued();
+        store.checkpoint(&claim_name("draft"), &10).unwrap();
+        assert_eq!(
+            send_once(&store, "draft", || panic!("duplicate")),
+            Some(SendReport::Unknown)
+        );
+        assert!(list(&store).is_empty());
+    }
+
+    #[test]
+    fn offline_before_submission_waits_and_preserves_the_filing_result() {
+        let store = queued();
+        assert_eq!(
+            send_once(&store, "draft", || Err(mail::Offline.into())),
+            None
+        );
+        let copy = mail::SentCopy::SavedLocally;
+        assert_eq!(
+            send_once(&store, "draft", || Ok(copy)),
+            Some(SendReport::Sent(copy))
+        );
+        assert_eq!(send_once(&store, "draft", || panic!("duplicate")), None);
+    }
 }

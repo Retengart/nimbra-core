@@ -235,6 +235,9 @@ impl Job {
             }
             if state.claim.is_none() {
                 state.claim = store.claim(&self.name);
+                if state.claim.is_none() {
+                    return false;
+                }
             }
             (state.stage, state.draft_id.clone(), state.outgoing.clone())
         };
@@ -245,7 +248,12 @@ impl Job {
                 outgoing: &outgoing,
             },
         };
-        let saved = store.save(&self.name, &written).is_ok();
+        let saved = if stage == Stage::Out {
+            store.checkpoint(&self.name, &written)
+        } else {
+            store.save(&self.name, &written)
+        }
+        .is_ok();
         // Taken back while it was written: what was just written goes too. Here or in
         // `forget`, whichever is last, as both look under the lock.
         let state = self.state();
@@ -291,6 +299,16 @@ impl Job {
     /// seconds before this returns (an IMAP account files it in Sent after). Once that is
     /// called, the result is `Ok`.
     pub fn send_then(&self, delivered: impl FnMut() + 'static) -> Option<anyhow::Result<()>> {
+        self.send_with_copy(delivered)
+            .map(|result| result.map(|_| ()))
+    }
+
+    /// Like send_then, retaining the filing outcome. An unconfirmed copy is still a
+    /// successful submission: it must leave the retry queue.
+    pub fn send_with_copy(
+        &self,
+        delivered: impl FnMut() + 'static,
+    ) -> Option<anyhow::Result<mail::SentCopy>> {
         {
             let mut state = self.state();
             if state.stage != Stage::Held {
@@ -299,16 +317,20 @@ impl Job {
             state.stage = Stage::Out;
         }
         // On disk as possibly sent before the request leaves.
-        self.write();
-        let (draft_id, outgoing) = self.mail();
-        let result = mail::when_delivered(delivered, || match &draft_id {
-            Some(id) => self.client.send_draft(id, &outgoing),
-            None => self.client.send_message(&outgoing),
-        });
+        let result = if self.write() {
+            let (draft_id, outgoing) = self.mail();
+            mail::when_delivered(delivered, || {
+                self.client.send_with_copy(draft_id.as_deref(), &outgoing)
+            })
+        } else {
+            Err(anyhow::anyhow!(
+                "Could not save the send state. Nothing was sent."
+            ))
+        };
         let mut state = self.state();
         if state.stage == Stage::Out {
             state.stage = match &result {
-                Ok(()) => Stage::Over,
+                Ok(_) => Stage::Over,
                 Err(error) if error.is::<mail::MayHaveArrived>() => Stage::Unsure,
                 // `mail::Busy` is raised before the request leaves (a JMAP request that
                 // waited too long for a slot, and the request that submits is the last one
@@ -430,6 +452,24 @@ mod tests {
                 ..mail::Outgoing::default()
             },
         }
+    }
+
+    #[test]
+    fn failure_to_record_out_stops_the_submission() {
+        let store = Arc::new(Store::temp());
+        let client = crate::testing::Fake::new("me@example.org");
+        let job = Job::new(
+            "me".into(),
+            1,
+            client.clone(),
+            Some(store.clone()),
+            with_file(vec![]),
+        )
+        .unwrap();
+        let _other_writer = store.claim(&job.name).unwrap();
+        assert!(job.send().unwrap().is_err());
+        assert_eq!(job.stage(), Stage::Refused);
+        assert!(client.sent.lock().unwrap().is_empty());
     }
 
     #[test]

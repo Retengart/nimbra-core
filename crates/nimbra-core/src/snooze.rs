@@ -146,6 +146,17 @@ pub fn carry_out_due<G>(
     connected: &HashMap<String, Arc<mail::Client>>,
     working: impl Fn() -> G,
 ) -> Vec<Snooze> {
+    carry_out_due_with_report(account, store, connected, working, |_| {})
+}
+
+/// Report background submissions even when a different account is on screen.
+pub fn carry_out_due_with_report<G>(
+    account: &str,
+    store: &Store,
+    connected: &HashMap<String, Arc<mail::Client>>,
+    working: impl Fn() -> G,
+    mut report: impl FnMut(crate::scheduled::SendReport),
+) -> Vec<Snooze> {
     let now = chrono::Utc::now().timestamp_millis();
     let mut back = Vec::new();
     let client_of = |whose: Option<&str>| connected.get(whose.unwrap_or(account));
@@ -164,7 +175,11 @@ pub fn carry_out_due<G>(
         }
         if let Some(client) = client_of(item.account.as_deref()) {
             let _working = working();
-            crate::scheduled::send(store, &**client, &item.draft_id);
+            if let Some(outcome) =
+                crate::scheduled::send_with_report(store, &**client, &item.draft_id)
+            {
+                report(outcome);
+            }
         }
     }
     back

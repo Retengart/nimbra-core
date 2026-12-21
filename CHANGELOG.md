@@ -9,11 +9,15 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ### Added
 - `Settings::compose_in_window`: whether new messages, replies and forwards open in a window of their own (desktop app). Off by default, and the engine does nothing with it. Settings backups keep it; a backup made on iOS or Android leaves it out, so importing one keeps the desktop's own, and older versions ignore it. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- Apps can use `scheduled::send_with_report` and `outbox::catch_up_with_report` to distinguish submission from filing. The existing `scheduled::send` and `outbox::catch_up` results are unchanged.
 
 ### Changed
 - The window of mail kept (`Window::cutoff_ms`) now starts at the beginning of a day (UTC), so it moves once a day instead of with the clock, and a thread is kept up to a day longer than the window says. Before, every sync's prune found every kept mailbox's edge older than the moving cutoff, moved it on by the seconds since the last sync, and forgot where the server's page past the window starts (`next_page`): each sync rewrote those rows, and scrolling past the kept mail always listed the server from its first page again. Thanks, [nils-fl](https://github.com/nils-fl).
 - A sync that found nothing new no longer writes the feed's point again where it already is. Thanks, [nils-fl](https://github.com/nils-fl).
 - IMAP: a mail check that found nothing new no longer saves the whole index again. It used to be turned into JSON, encrypted and written on every check (every 30 seconds by default, per account), a few MB to tens of MB on a large mailbox, while pages and thread opens waited for it. It is saved when its change feed moved, a folder was indexed for the first time or its messages changed, or what the server can do is new to it, and otherwise at most every five minutes. The index is now held only while it is turned into JSON, not while it is encrypted and written, and a record is encrypted where it lies instead of being copied whole once more. The file format is unchanged. Thanks, [nils-fl](https://github.com/nils-fl).
+
+### Fixed
+- IMAP accounts can recover an unfiled Sent copy without submitting the message again. A lost SMTP reply stops automatic retries of a scheduled draft. Recovery may look for the message but cannot append it without confirmed acceptance. Thanks, [Retengart](https://github.com/Retengart).
 
 ## [0.1.108] - 2026-12-21
 
