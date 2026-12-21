@@ -710,7 +710,7 @@ pub struct OutgoingFile {
 
 /// A file's bytes as base64 text: as a list of numbers, the JSON a message being sent is
 /// kept as was 3.5 times their size. Reads that list too, from what was kept before.
-pub(crate) mod file_bytes {
+mod file_bytes {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use serde::de::{Error, SeqAccess, Visitor};
@@ -2763,18 +2763,21 @@ pub trait Provider: Send + Sync {
     }
     /// Sends a draft as it is saved.
     fn send_saved_draft(&self, id: &str) -> Result<()>;
-    /// A scheduled draft has the same filing guarantees as an immediate submission.
+    /// The same, saying what became of its copy in Sent. Blocking (network).
     fn send_saved_with_copy(&self, id: &str) -> Result<SentCopy> {
         self.send_saved_draft(id)?;
         Ok(SentCopy::ProviderManaged)
     }
     fn delete_draft(&self, id: &str) -> Result<()>;
     fn send_message(&self, outgoing: &Outgoing) -> Result<()>;
-    /// On explicit reload of Sent, retry filing local copies only. None if there was no work.
+    /// Files in Sent the copies an IMAP account kept of messages it sent (`SavedLocally`),
+    /// never sending one again; for when the user reloads Sent. `None`: there were none.
+    /// Blocking (network).
     fn retry_sent_copies(&self) -> Option<SentCopy> {
         None
     }
-    /// Submit once, reporting filing separately from a failure to submit.
+    /// Sends a message (and deletes its draft, when it has one) once, saying what became of
+    /// its copy in Sent apart from whether it was sent. Blocking (network).
     fn send_with_copy(&self, draft: Option<&str>, outgoing: &Outgoing) -> Result<SentCopy> {
         match draft {
             Some(id) => self.send_draft(id, outgoing)?,

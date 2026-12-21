@@ -526,9 +526,11 @@ impl Store {
             }
             drop(output);
             std::fs::rename(&temp, &path)?;
+            // The rename too, where the system can say so. Some file systems cannot sync a
+            // folder: the record itself is on disk already, so that is no reason to fail.
             #[cfg(unix)]
             if durable {
-                std::fs::File::open(&self.dir)?.sync_all()?;
+                let _ = std::fs::File::open(&self.dir).and_then(|dir| dir.sync_all());
             }
             Ok(())
         })()
@@ -852,12 +854,14 @@ impl Store {
 
     /// Deletes a record and its claim.
     pub fn remove(&self, name: &str) {
-        if self.try_remove(name).is_err() {
-            eprintln!("nimbra: could not remove a record from the mail store");
+        if let Ok(path) = self.path(name) {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path.with_extension("lock"));
         }
     }
 
-    /// Missing records are already removed. Keep the claim if deleting the record failed.
+    /// The same, saying whether the record is gone (one that was never there is). Its
+    /// claim stays when the record could not be deleted.
     pub(crate) fn try_remove(&self, name: &str) -> Result<()> {
         let path = self.path(name)?;
         for file in [&path, &path.with_extension("lock")] {
@@ -898,6 +902,11 @@ impl Store {
 
     pub(crate) fn has_record(&self, name: &str) -> Result<bool> {
         Ok(self.path(name)?.try_exists()?)
+    }
+
+    /// When a record was last written.
+    pub(crate) fn written(&self, name: &str) -> Option<std::time::SystemTime> {
+        self.path(name).ok()?.metadata().ok()?.modified().ok()
     }
 
     fn path(&self, name: &str) -> Result<PathBuf> {

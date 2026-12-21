@@ -146,16 +146,29 @@ pub fn carry_out_due<G>(
     connected: &HashMap<String, Arc<mail::Client>>,
     working: impl Fn() -> G,
 ) -> Vec<Snooze> {
-    carry_out_due_with_report(account, store, connected, working, |_| {})
+    carry_out(account, store, connected, working, None)
 }
 
-/// Report background submissions even when a different account is on screen.
+/// The same, with what became of each scheduled send (`scheduled::send_with_report`), also
+/// of an account that is not on screen.
 pub fn carry_out_due_with_report<G>(
     account: &str,
     store: &Store,
     connected: &HashMap<String, Arc<mail::Client>>,
     working: impl Fn() -> G,
     mut report: impl FnMut(crate::scheduled::SendReport),
+) -> Vec<Snooze> {
+    carry_out(account, store, connected, working, Some(&mut report))
+}
+
+/// `report`: scheduled sends go through `scheduled::send_with_report`; without it,
+/// `scheduled::send`.
+fn carry_out<G>(
+    account: &str,
+    store: &Store,
+    connected: &HashMap<String, Arc<mail::Client>>,
+    working: impl Fn() -> G,
+    mut report: Option<&mut dyn FnMut(crate::scheduled::SendReport)>,
 ) -> Vec<Snooze> {
     let now = chrono::Utc::now().timestamp_millis();
     let mut back = Vec::new();
@@ -175,10 +188,17 @@ pub fn carry_out_due_with_report<G>(
         }
         if let Some(client) = client_of(item.account.as_deref()) {
             let _working = working();
-            if let Some(outcome) =
-                crate::scheduled::send_with_report(store, &**client, &item.draft_id)
-            {
-                report(outcome);
+            match report.as_mut() {
+                Some(report) => {
+                    if let Some(outcome) =
+                        crate::scheduled::send_with_report(store, &**client, &item.draft_id)
+                    {
+                        report(outcome);
+                    }
+                }
+                None => {
+                    crate::scheduled::send(store, &**client, &item.draft_id);
+                }
             }
         }
     }

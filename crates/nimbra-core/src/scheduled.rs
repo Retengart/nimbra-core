@@ -26,11 +26,14 @@ pub enum Outcome {
     Gone,
 }
 
+/// What became of a scheduled send (`send_with_report`).
 #[derive(Debug, PartialEq)]
 pub enum SendReport {
+    /// Sent, and what became of its copy in Sent.
     Sent(mail::SentCopy),
     /// A previous submission may have reached the server. Never submit the draft again automatically.
     Unknown,
+    /// Not sent, as what is needed to send it only once could not be saved: tried again.
     NotSaved,
     /// Its draft is gone: sent already, or deleted.
     Gone,
@@ -75,8 +78,13 @@ pub fn remove(store: &Store, draft_id: &str) -> anyhow::Result<()> {
 
 /// Sends one, unless someone else is on it or has sent it. `None`: nothing came of it.
 /// Blocking.
+/// As before `send_with_report`: a send whose answer never came is tried again on a later
+/// check, as `None`.
 pub fn send(store: &Store, client: &mail::Client, draft_id: &str) -> Option<Outcome> {
-    send_with_report(store, client, draft_id).and_then(SendReport::completed)
+    send_once(store, draft_id, false, || {
+        client.send_saved_with_copy(draft_id)
+    })
+    .and_then(SendReport::completed)
 }
 
 impl SendReport {
@@ -90,37 +98,49 @@ impl SendReport {
     }
 }
 
-/// Like `send`, with separate outcomes for filing and an interrupted submission.
+/// Like `send`, with separate outcomes for filing and an interrupted submission. A send
+/// whose answer never came (or that a crash cut short) is never tried again: it leaves the
+/// schedule as `Unknown`, its draft kept, for the app to tell the user to check Sent.
 pub fn send_with_report(
     store: &Store,
     client: &mail::Client,
     draft_id: &str,
 ) -> Option<SendReport> {
-    send_once(store, draft_id, || client.send_saved_with_copy(draft_id))
+    send_once(store, draft_id, true, || {
+        client.send_saved_with_copy(draft_id)
+    })
 }
 
+/// `once`: never submit a second time after an unclear answer (`send_with_report`).
+/// Without it, such a send is tried again on a later check, as `send` always did.
 fn send_once(
     store: &Store,
     draft_id: &str,
+    once: bool,
     submit: impl FnOnce() -> anyhow::Result<mail::SentCopy>,
 ) -> Option<SendReport> {
     let name = claim_name(draft_id);
     let _claim = store.claim(&name)?;
-    let item = list(store)
+    let Some(item) = list(store)
         .into_iter()
-        .find(|item| item.draft_id == draft_id)?;
+        .find(|item| item.draft_id == draft_id)
+    else {
+        // Done with already: what is left of it goes.
+        store.remove(&name);
+        return None;
+    };
     // A crash between submission and list removal must not schedule a second submission.
     let outcome = match store.has_record(&name) {
-        Ok(true) => SendReport::Unknown,
-        Err(_) => return Some(SendReport::NotSaved),
-        Ok(false) => {
-            if store.checkpoint(&name, &item.at_ms).is_err() {
+        Ok(true) if once => SendReport::Unknown,
+        Err(_) if once => return Some(SendReport::NotSaved),
+        _ => {
+            if once && store.checkpoint(&name, &item.at_ms).is_err() {
                 store.remove(&name);
                 return Some(SendReport::NotSaved);
             }
             match submit() {
                 Ok(copy) => SendReport::Sent(copy),
-                Err(error) if error.is::<mail::MayHaveArrived>() => SendReport::Unknown,
+                Err(error) if once && error.is::<mail::MayHaveArrived>() => SendReport::Unknown,
                 Err(error) if mail::is_gone(&error) => SendReport::Gone,
                 Err(_) => {
                     store.remove(&name);
@@ -226,22 +246,54 @@ mod tests {
             SendReport::Sent(mail::SentCopy::SavedLocally).completed(),
             Some(Outcome::Sent)
         );
+    }
 
+    #[test]
+    fn an_unclear_answer_is_tried_again_by_send_as_before() {
         let store = queued();
-        store.checkpoint(&claim_name("draft"), &10).unwrap();
+        let unclear = || Err(anyhow::anyhow!(mail::Offline).context(mail::MayHaveArrived));
+        assert_eq!(send_once(&store, "draft", false, unclear), None);
+        assert_eq!(list(&store).len(), 1);
+        // Nor does what `send_with_report` noted of an earlier try stop `send`.
         let fake = crate::testing::Fake::new("me@example.org");
-        assert_eq!(send(&store, &*fake, "draft"), None);
-        assert!(fake.sent.lock().unwrap().is_empty());
+        let draft = {
+            use crate::mail::Provider;
+            fake.save_draft(None, &mail::Outgoing::default())
+                .unwrap()
+                .id
+        };
+        let store = {
+            let store = Store::temp();
+            add(
+                &store,
+                Scheduled {
+                    draft_id: draft.clone(),
+                    at_ms: 10,
+                    subject: String::new(),
+                    account: None,
+                },
+            )
+            .unwrap();
+            store.checkpoint(&claim_name(&draft), &10).unwrap();
+            store
+        };
+        assert_eq!(send(&store, &*fake, &draft), Some(Outcome::Sent));
+        assert_eq!(fake.sent.lock().unwrap().len(), 1);
+        assert!(list(&store).is_empty());
+        assert!(!store.has_record(&claim_name(&draft)).unwrap());
     }
 
     #[test]
     fn lost_smtp_reply_is_never_retried_even_if_the_connection_went_offline() {
         let store = queued();
-        let outcome = send_once(&store, "draft", || {
+        let outcome = send_once(&store, "draft", true, || {
             Err(anyhow::anyhow!(mail::Offline).context(mail::MayHaveArrived))
         });
         assert_eq!(outcome, Some(SendReport::Unknown));
-        assert_eq!(send_once(&store, "draft", || panic!("duplicate")), None);
+        assert_eq!(
+            send_once(&store, "draft", true, || panic!("duplicate")),
+            None
+        );
     }
 
     #[test]
@@ -279,11 +331,23 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_no_longer_scheduled_leaves_nothing_behind() {
+        let store = Store::temp();
+        let name = claim_name("draft");
+        store.checkpoint(&name, &10).unwrap();
+        assert_eq!(
+            send_once(&store, "draft", true, || panic!("not scheduled")),
+            None
+        );
+        assert!(!store.has_record(&name).unwrap());
+    }
+
+    #[test]
     fn interrupted_submission_is_taken_off_the_schedule() {
         let store = queued();
         store.checkpoint(&claim_name("draft"), &10).unwrap();
         assert_eq!(
-            send_once(&store, "draft", || panic!("duplicate")),
+            send_once(&store, "draft", true, || panic!("duplicate")),
             Some(SendReport::Unknown)
         );
         assert!(list(&store).is_empty());
@@ -293,14 +357,17 @@ mod tests {
     fn offline_before_submission_waits_and_preserves_the_filing_result() {
         let store = queued();
         assert_eq!(
-            send_once(&store, "draft", || Err(mail::Offline.into())),
+            send_once(&store, "draft", true, || Err(mail::Offline.into())),
             None
         );
         let copy = mail::SentCopy::SavedLocally;
         assert_eq!(
-            send_once(&store, "draft", || Ok(copy)),
+            send_once(&store, "draft", true, || Ok(copy)),
             Some(SendReport::Sent(copy))
         );
-        assert_eq!(send_once(&store, "draft", || panic!("duplicate")), None);
+        assert_eq!(
+            send_once(&store, "draft", true, || panic!("duplicate")),
+            None
+        );
     }
 }

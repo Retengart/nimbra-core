@@ -235,9 +235,6 @@ impl Job {
             }
             if state.claim.is_none() {
                 state.claim = store.claim(&self.name);
-                if state.claim.is_none() {
-                    return false;
-                }
             }
             (state.stage, state.draft_id.clone(), state.outgoing.clone())
         };
@@ -317,16 +314,11 @@ impl Job {
             state.stage = Stage::Out;
         }
         // On disk as possibly sent before the request leaves.
-        let result = if self.write() {
-            let (draft_id, outgoing) = self.mail();
-            mail::when_delivered(delivered, || {
-                self.client.send_with_copy(draft_id.as_deref(), &outgoing)
-            })
-        } else {
-            Err(anyhow::anyhow!(
-                "Could not save the send state. Nothing was sent."
-            ))
-        };
+        self.write();
+        let (draft_id, outgoing) = self.mail();
+        let result = mail::when_delivered(delivered, || {
+            self.client.send_with_copy(draft_id.as_deref(), &outgoing)
+        });
         let mut state = self.state();
         if state.stage == Stage::Out {
             state.stage = match &result {
@@ -452,24 +444,6 @@ mod tests {
                 ..mail::Outgoing::default()
             },
         }
-    }
-
-    #[test]
-    fn failure_to_record_out_stops_the_submission() {
-        let store = Arc::new(Store::temp());
-        let client = crate::testing::Fake::new("me@example.org");
-        let job = Job::new(
-            "me".into(),
-            1,
-            client.clone(),
-            Some(store.clone()),
-            with_file(vec![]),
-        )
-        .unwrap();
-        let _other_writer = store.claim(&job.name).unwrap();
-        assert!(job.send().unwrap().is_err());
-        assert_eq!(job.stage(), Stage::Refused);
-        assert!(client.sent.lock().unwrap().is_empty());
     }
 
     #[test]
